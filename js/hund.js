@@ -1,6 +1,31 @@
 /*
  * 混沌大学 —— 会员改写统一脚本（单条 Loon Response Script）
  *
+ * === 本轮（12-30 21:36 HAR + H5 线上 bundle Article-BYRHYpGd.js）新增根因 ===
+ * A) 文章阅读付费墙是服务端截断：
+ *      /app10/article/detail 返回 truncated:true、trial_read_percent:16、
+ *      trial_end_para_idx:33、toc[].locked:true；paras 只下发前 34 段（全文到 para_idx 166）。
+ *      H5 文章页直接按 article.truncated 渲染「开通会员，读完全文」区块。
+ *      脚本只能把 truncated/trial_read_percent/trial_end_para_idx/toc.locked 改掉，
+ *      让客户端不弹付费墙、目录可点；后 ~84% 正文服务端根本没发，代理层无法补出。
+ * B) 月刊期次页：
+ *      /app10/issue/detail 与 /app10/issue/year 用布尔 unlocked 控制内容；
+ *      未解锁期次 !unlocked 时前端直接清空 sections 并显示解锁倒计时卡片。
+ * C) 布尔字段之前全部漏改：
+ *      FALLBACK_MAP 的目标值都是 number，patchTree 要求 typeof 严格一致，
+ *      所以 locked:true、unlocked:false、is_free_4_user:false、truncated:true 一个都改不到。
+ *      现在允许 number<->boolean 互转，并保持原字段的布尔类型。
+ * D) 路由拼写错误：
+ *      抓包里实际接口是 /online/schedule，之前只写了 /online/schedule/list，
+ *      SCHEDULE_MAP 从未命中。
+ * E) 缓存/压缩偶发失效：
+ *      这批 JSON 响应带 ETag（如 W/"b3b4..."）且 Content-Encoding: gzip，
+ *      Content-Type 还是 text/html；命中 304 时 body 为空、gzip 未解时脚本跳过，
+ *      都会让 App 用回未改写的旧 user_info —— 这是「有时候」提示没开通的主因。
+ *      插件侧已改为请求去掉 If-None-Match / If-Modified-Since / Accept-Encoding，
+ *      响应统一删 ETag / 禁缓存。
+ *
+ * === 早前（19:00 批次）依据与结论 ===
  * 依据：ProxyPin 18:17 / 18:33 / 18:57 / 19:00 四份 HAR
  *       + H5 前端 bundle（yxs-pic.oss-cn-beijing.aliyuncs.com）
  *         /dhy/index.3d3d7d22.js              会员购买页
@@ -140,12 +165,37 @@ const AGENT_AUTH_MAP = {
   courseLearningReady: true
 };
 
-const SCHEDULE_MAP = { has_right: 1 };
+const SCHEDULE_MAP = {
+  has_right: 1,
+  is_free_4_user: true
+};
 if (AGGRESSIVE) {
   SCHEDULE_MAP.state_control = 1;
   SCHEDULE_MAP.free_trial = 0;
   SCHEDULE_MAP.has_bought = 1;
 }
+
+/* 文章详情：服务端已经截断正文（截断标志 + 试读百分比 + 目录锁定位）。
+   这里只能拆掉客户端付费墙与目录锁，不能变出没下发的段落。 */
+const ARTICLE_MAP = {
+  truncated: false,
+  trial_read_percent: 100,
+  trial_end_para_idx: 99999,
+  locked: false
+};
+
+/* 月刊期次：未解锁期次前端会清空 sections 并显示解锁倒计时卡片 */
+const ISSUE_MAP = {
+  unlocked: true
+};
+
+/* 课程包详情：底部「开通会员 学700+好课」横条由 boutique.is_dhy 控制 */
+const PACKAGE_MAP = {
+  is_dhy: true,
+  has_right: true,
+  is_free_4_user: true,
+  locked: false
+};
 
 /* 兜底表：语义绝对明确的标量字段；不含时间戳、文案、枚举、URL */
 const FALLBACK_MAP = {
@@ -158,6 +208,9 @@ const FALLBACK_MAP = {
   is_vip: 1, is_member: 1,
   need_buy: 0, need_pay: 0, need_vip: 0,
   is_locked: 0, locked: 0, is_trial: 0,
+  /* 布尔型权限字段：patchTree 已支持 number<->boolean 互转 */
+  unlocked: true, truncated: false, is_free: true, is_free_4_user: true,
+  has_access: true, can_access: true,
   dhy_left_days: FAR_DAYS, normal_member_days: FAR_DAYS,
   course_right_days: FAR_DAYS, new_user_dhy_days: FAR_DAYS,
   remaining_days: FAR_DAYS, left_days: FAR_DAYS, vip_left_days: FAR_DAYS
@@ -192,9 +245,20 @@ function patchTree(node, mapping, stat, depth) {
     if (!container && Object.prototype.hasOwnProperty.call(mapping, k)) {
       const target = mapping[k];
       // null 允许被替换成标量（agent 的 remainingDays 是 null）
-      const typeOk = (cur === null && typeof target !== "object") || typeof cur === typeof target;
-      if (typeOk && cur !== target) {
-        node[k] = target;
+      // number<->boolean 视为同类型：locked:true 这类布尔门控之前被 typeof 判断整批放过
+      let val;
+      if (cur === null) {
+        if (typeof target === "object") val = undefined;
+        else val = target;
+      } else if (typeof cur === typeof target) {
+        val = target;
+      } else if (typeof cur === "boolean" && typeof target === "number") {
+        val = target !== 0;
+      } else if (typeof cur === "number" && typeof target === "boolean") {
+        val = target ? 1 : 0;
+      }
+      if (val !== undefined && cur !== val) {
+        node[k] = val;
         stat.n++;
         if (stat.keys.indexOf(k) === -1) stat.keys.push(k);
       }
@@ -219,6 +283,7 @@ function ensureSkuModes(node, stat, depth) {
     return;
   }
   if (!isObj(node)) return;
+  if (node.sku_list === null) node.sku_list = [];
   if (Array.isArray(node.sku_list)) {
     const present = {};
     node.sku_list.forEach(function (x) {
@@ -272,8 +337,17 @@ function pickMapping(key) {
       return [UPCONFIG_MAP, "升级配置"];
     case "user.hundun.cn/activity/sale/detail":
       return [SALE_MAP, "活动详情"];
+    case "course.hundun.cn/online/schedule":
     case "course.hundun.cn/online/schedule/list":
       return [SCHEDULE_MAP, "课程列表权限"];
+    case "course.hundun.cn/boutique/get_package_detail":
+    case "course.hundun.cn/boutique/get_package_brief":
+      return [PACKAGE_MAP, "课程包权限"];
+    case "capi.hundun.cn/app10/article/detail":
+      return [ARTICLE_MAP, "文章试读解锁"];
+    case "capi.hundun.cn/app10/issue/detail":
+    case "capi.hundun.cn/app10/issue/year":
+      return [ISSUE_MAP, "月刊期次解锁"];
     default:
       if (key === "tools.hundun.cn/h5Bin/hundun-agent/api/auth/membership/refresh") {
         return [AGENT_MEMBERSHIP_MAP, "AI助手会员"];
@@ -295,6 +369,12 @@ function main() {
   const loc = parseUrl($request && $request.url);
   const key = loc.host + loc.path;
   const raw = $response && $response.body;
+
+  if ($response && $response.status === 304) {
+    log("命中 304（无 body 可改），检查插件 Rewrite 是否删掉了 If-None-Match: " + key);
+    $done({});
+    return;
+  }
 
   const isAgentAuth = key.indexOf("tools.hundun.cn/h5Bin/hundun-agent/api/auth/") === 0;
   const fixStatus = FIX_AUTH_STATUS && isAgentAuth && $response && $response.status === 401;
