@@ -25,6 +25,16 @@
  *      插件侧已改为请求去掉 If-None-Match / If-Modified-Since / Accept-Encoding，
  *      响应统一删 ETag / 禁缓存。
  *
+ * === 12-30 22:13 方案 B：文章音频注入 ===
+ * 非会员 article/detail 不下发 audio，但音频本体是公开静态文件：
+ *   https://ossweb.hundun.cn/home-v10-audio/{YYYY-MM-DD}/{article_id}_g8_{voice}.mp3
+ * 会员响应里的 4 个音色：longnan_v3.1 / xuyanchu_v3.1 / yezhiqing_v3.1 / longke_v3.1；
+ * 128kbps CBR，duration_sec = 文件字节数 / 16000（两份样本 4 音色全部精确吻合）。
+ * 日期目录与封面 URL 的日期相差 -3~+7 天内（样本 0 天与 +2 天），脚本在响应阶段用
+ * $httpClient.head 并发探测候选日期，命中后补齐 audio 对象，并用 $persistentStore 缓存。
+ * 这样非会员的 H5/原生文章页也能显示「听全文」，可完整收听 40~60 分钟全文音频。
+ * 探测失败不影响原响应：最多等待 8s，超时原样返回已 patch 的 JSON。
+ *
  * === 12-30 22:02 体验会员 vs 21:47 非会员 全接口 diff ===
  * 所有业务接口逐字段对比后，真正随会员身份变化的只有：
  *   - get_user_info: dhy_left_days / dhy_expire_time_display / tag（is_dhy_user、sku_list、
@@ -138,6 +148,23 @@ const FIX_AUTH_STATUS = true;
 
 /* 仍看不了正课时再试：会动 state_control / free_trial 这类枚举，可能破坏已通的拖动 */
 const AGGRESSIVE = false;
+
+/* 方案 B：文章音频注入（OSS 公开 mp3；Loon 用 $httpClient.head 探测日期目录） */
+const AUDIO_PATCH = true;
+const AUDIO_PREFIX = "https://ossweb.hundun.cn/home-v10-audio/";
+const AUDIO_VOICES = [
+  { voice: "longnan_v3.1", label: "龙楠 · 男" },
+  { voice: "xuyanchu_v3.1", label: "许言初 · 女" },
+  { voice: "yezhiqing_v3.1", label: "叶知晴 · 女" },
+  { voice: "longke_v3.1", label: "小馄饨" }
+];
+const AUDIO_DAY_BEFORE = 3;
+const AUDIO_DAY_AFTER = 7;
+const AUDIO_BYTES_PER_SEC = 16000;
+const AUDIO_CACHE_PREFIX = "hund_audio_v1_";
+const AUDIO_MISS_TTL = 6 * 3600 * 1000;
+const AUDIO_FOUND_TTL = 30 * 24 * 3600 * 1000;
+const AUDIO_WAIT_MS = 8000;
 
 function log(msg) {
   console.log("[hund] " + msg);
@@ -410,6 +437,146 @@ function pickMapping(key) {
   }
 }
 
+/* ---------- 方案 B：文章音频 OSS 探测 ---------- */
+function headerOf(h, name) {
+  if (!h) return "";
+  const lower = String(name).toLowerCase();
+  for (const k in h) {
+    if (String(k).toLowerCase() === lower) return h[k];
+  }
+  return "";
+}
+
+function audioCacheGet(id) {
+  try {
+    const s = $persistentStore.read(AUDIO_CACHE_PREFIX + id);
+    if (!s) return null;
+    const o = JSON.parse(s);
+    if (!o || typeof o !== "object") return null;
+    if (o.miss) return (Date.now() - (o.ts || 0) < AUDIO_MISS_TTL) ? { miss: true } : null;
+    if (o.audio && o.audio.voices && o.audio.voices.length &&
+        Date.now() - (o.ts || 0) < AUDIO_FOUND_TTL) return o.audio;
+    return null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function audioCacheSet(id, audio) {
+  try {
+    $persistentStore.write(JSON.stringify({ ts: Date.now(), audio: audio }), AUDIO_CACHE_PREFIX + id);
+  } catch (e) {}
+}
+
+function audioCacheMiss(id) {
+  try {
+    $persistentStore.write(JSON.stringify({ ts: Date.now(), miss: true }), AUDIO_CACHE_PREFIX + id);
+  } catch (e) {}
+}
+
+function coverDateParts(data) {
+  const url = (data && data.cover && data.cover.url) || "";
+  let m = /home-v10-article\/(\d{4})(\d{2})(\d{2})\//.exec(url);
+  if (!m) m = /home-v10-article\/(\d{4})-(\d{2})-(\d{2})\//.exec(url);
+  if (!m) return null;
+  return { y: parseInt(m[1], 10), m: parseInt(m[2], 10), d: parseInt(m[3], 10) };
+}
+
+function shiftDay(p, delta) {
+  const dt = new Date(Date.UTC(p.y, p.m - 1, p.d) + delta * 86400000);
+  const mm = dt.getUTCMonth() + 1;
+  const dd = dt.getUTCDate();
+  return dt.getUTCFullYear() + "-" + (mm < 10 ? "0" : "") + mm + "-" + (dd < 10 ? "0" : "") + dd;
+}
+
+function probeAudioHead(url, cb) {
+  try {
+    $httpClient.head({
+      url: url,
+      timeout: 3500,
+      headers: { "User-Agent": "Mozilla/5.0" },
+      node: "DIRECT"
+    }, function (err, resp) {
+      cb(!err && resp && resp.status === 200 ? resp : null);
+    });
+  } catch (e) {
+    cb(null);
+  }
+}
+
+function resolveAudio(data, done) {
+  let finished = false;
+  const finish = function (audio) {
+    if (finished) return;
+    finished = true;
+    done(audio);
+  };
+  // 兜底：探测超时不影响原响应
+  setTimeout(function () { finish(null); }, AUDIO_WAIT_MS);
+
+  const id = String(data.article_id || "");
+  const cp = coverDateParts(data);
+  if (!id || !cp) {
+    log("音频探测跳过：缺少 article_id 或封面日期");
+    finish(null);
+    return;
+  }
+
+  const candidates = [];
+  for (let d = -AUDIO_DAY_BEFORE; d <= AUDIO_DAY_AFTER; d++) candidates.push(shiftDay(cp, d));
+
+  let resolved = false;
+  let pending = candidates.length;
+
+  function loadVoices(day) {
+    const results = new Array(AUDIO_VOICES.length);
+    let left = AUDIO_VOICES.length;
+    AUDIO_VOICES.forEach(function (v, idx) {
+      const url = AUDIO_PREFIX + day + "/" + id + "_g8_" + v.voice + ".mp3";
+      probeAudioHead(url, function (resp) {
+        if (finished) return;
+        if (resp) {
+          const size = parseInt(headerOf(resp.headers, "content-length"), 10) || 0;
+          results[idx] = {
+            voice: v.voice,
+            label: v.label,
+            url: url,
+            duration_sec: size > 0 ? Math.round(size / AUDIO_BYTES_PER_SEC) : 0
+          };
+        }
+        if (--left === 0) {
+          const voices = results.filter(Boolean);
+          if (!voices.length) {
+            audioCacheMiss(id);
+            finish(null);
+            return;
+          }
+          const main = voices[0];
+          const audio = { url: main.url, duration_sec: main.duration_sec, voices: voices };
+          audioCacheSet(id, audio);
+          log("音频命中 " + day + " / " + id + " 共 " + voices.length + " 个音色 / " + main.duration_sec + "s");
+          finish(audio);
+        }
+      });
+    });
+  }
+
+  candidates.forEach(function (day) {
+    const testUrl = AUDIO_PREFIX + day + "/" + id + "_g8_" + AUDIO_VOICES[0].voice + ".mp3";
+    probeAudioHead(testUrl, function (resp) {
+      if (finished || resolved) return;
+      if (resp) {
+        resolved = true;
+        loadVoices(day);
+      } else if (--pending === 0) {
+        audioCacheMiss(id);
+        log("音频探测未命中（窗口 " + candidates.length + " 天） " + id);
+        finish(null);
+      }
+    });
+  });
+}
+
 function main() {
   // CORS 预检、204 空响应：静默放行，避免日志噪音
   if ($request && $request.method === "OPTIONS") {
@@ -478,17 +645,53 @@ function main() {
     return;
   }
 
-  if (stat.n === 0 && !fixStatus) {
-    log("无需改写 [" + picked[1] + "] " + key);
-    $done({});
+  let responded = false;
+  function finish(audio, source) {
+    if (responded) return;
+    responded = true;
+    if (audio && isObj(obj) && isObj(obj.data)) {
+      obj.data.audio = audio;
+      stat.n++;
+      stat.keys.push("audio(" + source + ")");
+    }
+    if (stat.n === 0 && !fixStatus) {
+      log("无需改写 [" + picked[1] + "] " + key);
+      $done({});
+      return;
+    }
+    log("改写完成 [" + picked[1] + "] " + key + " 共 " + stat.n + " 处 / " + stat.keys.join(",") +
+        (fixStatus ? " / 401->200" : ""));
+    const out = { body: JSON.stringify(obj), headers: cleanHeaders($response.headers) };
+    if (fixStatus) out.status = 200;
+    $done(out);
+  }
+
+  // 方案 B：非会员文章响应不含 audio，但能从公开 OSS 探测到全文音频地址
+  if (AUDIO_PATCH && key === "capi.hundun.cn/app10/article/detail" &&
+      isObj(obj) && isObj(obj.data) && obj.data.article_id &&
+      !obj.data.audio && obj.data.has_audio !== false) {
+    const cached = audioCacheGet(String(obj.data.article_id));
+    if (cached) {
+      if (cached.miss) {
+        log("音频探测跳过：近期未命中缓存 " + obj.data.article_id);
+        finish(null, "");
+      } else {
+        finish(cached, "缓存");
+      }
+      return;
+    }
+    try {
+      resolveAudio(obj.data, function (audio) {
+        finish(audio, "OSS探测");
+      });
+    } catch (e) {
+      log("音频探测异常，跳过: " + e);
+      finish(null, "");
+    }
     return;
   }
 
-  log("改写完成 [" + picked[1] + "] " + key + " 共 " + stat.n + " 处 / " + stat.keys.join(",") +
-      (fixStatus ? " / 401->200" : ""));
-  const out = { body: JSON.stringify(obj), headers: cleanHeaders($response.headers) };
-  if (fixStatus) out.status = 200;
-  $done(out);
+  finish(null, "");
 }
 
 try {
