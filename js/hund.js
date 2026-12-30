@@ -25,6 +25,21 @@
  *      插件侧已改为请求去掉 If-None-Match / If-Modified-Since / Accept-Encoding，
  *      响应统一删 ETag / 禁缓存。
  *
+ * === 12-30 22:02 体验会员 vs 21:47 非会员 全接口 diff ===
+ * 所有业务接口逐字段对比后，真正随会员身份变化的只有：
+ *   - get_user_info: dhy_left_days / dhy_expire_time_display / tag（is_dhy_user、sku_list、
+ *       dhy_expire_time 体验会员也仍是 0/[]/0，说明服务端按账号判权，客户端字段只管 UI）
+ *   - dhy/index: dhy_expire_desc（脚本已改）
+ *   - online/schedule/list: 课包 has_right 0->1；qrcode/qrtext 清空（不再显示扫码兑换）；
+ *       has_bought 始终 0，state_control/free_trial 不变，课程项无任何字段变化
+ *   - article/detail: 服务端下发全部 paras + audio，去掉 trial_read_percent/trial_end_para_idx
+ *      （正文与音频只在服务端，脚本改不了；UI 标志已由 ARTICLE_MAP 处理）
+ *   - issue/detail: question_book.state intro->empty（不伪造，避免点生成被服务端拒绝）
+ *   - broadcast/home/*、activity/thematics、reddot、get_config、sale/detail、get_up_config_info
+ *      均无会员相关字段；schedule 的 entry.img_url 只是运营横幅轮换，不处理。
+ * 脚本现已覆盖的：has_right 全 1 + qrcode/qrtext 清空，比体验会员覆盖的课包还多
+ * （体验会员 cxxy/swop/部分 yxs 仍为 0）。
+ *
  * === 12-30 22:02 体验会员 HAR 校准 ===
  * 体验会员态（服务端真实权益）对比出的字段规律：
  * - user_info: is_dhy_user 仍为 0、sku_list 仍为 []、dhy_expire_time 仍为 0，
@@ -199,7 +214,10 @@ const AGENT_AUTH_MAP = {
 
 const SCHEDULE_MAP = {
   has_right: 1,
-  is_free_4_user: true
+  is_free_4_user: true,
+  /* 会员态课包 qrcode/qrtext 为空串，不再给「扫码兑换该课包」入口 */
+  qrcode: "",
+  qrtext: ""
 };
 if (AGGRESSIVE) {
   SCHEDULE_MAP.state_control = 1;
@@ -225,7 +243,9 @@ const PACKAGE_MAP = {
   is_dhy: true,
   has_right: true,
   is_free_4_user: true,
-  locked: false
+  locked: false,
+  qrcode: "",
+  qrtext: ""
 };
 
 /* 兜底表：语义绝对明确的标量字段；不含时间戳、文案、枚举、URL */
