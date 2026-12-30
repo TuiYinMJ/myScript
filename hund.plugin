@@ -26,7 +26,7 @@ response if ${url} ~= /^https:\/\/(?:user|capi|course)\.hundun\.cn\/|^https:\/\/
 #
 # 最稳妥的用法（不受 GitHub raw 连通性与远程缓存影响）：
 #   把 js/hund.js 放进 Loon 脚本目录，改用同目录下的 hund-local.plugin（script("hund.js")）。
-response if ${url} ~= /^https:\/\/(?:user|capi|course)\.hundun\.cn\/|^https:\/\/tools\.hundun\.cn\/h5Bin\/hundun-agent\/api\/auth\//i then script("https://raw.githubusercontent.com/TuiYinMJ/myScript/refs/heads/master/js/hund.js?v=4") with tag="混沌会员全接口", timeout=20, requires_body=true, debug=true
+response if ${url} ~= /^https:\/\/(?:user|capi|course)\.hundun\.cn\/|^https:\/\/tools\.hundun\.cn\/h5Bin\/hundun-agent\/api\/auth\//i then script("https://raw.githubusercontent.com/TuiYinMJ/myScript/refs/heads/master/js/hund.js?v=6") with tag="混沌会员全接口", timeout=20, requires_body=true, debug=true
 
 [MITM]
 hostname = user.hundun.cn, capi.hundun.cn, course.hundun.cn, tools.hundun.cn

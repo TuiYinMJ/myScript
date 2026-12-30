@@ -25,6 +25,38 @@
  *      插件侧已改为请求去掉 If-None-Match / If-Modified-Since / Accept-Encoding，
  *      响应统一删 ETag / 禁缓存。
  *
+ * === 12-30 22:02 体验会员 HAR 校准 ===
+ * 体验会员态（服务端真实权益）对比出的字段规律：
+ * - user_info: is_dhy_user 仍为 0、sku_list 仍为 []、dhy_expire_time 仍为 0，
+ *       只有 dhy_left_days=3 / dhy_expire_time_display / tag 变化 => 全文权益是账号级，
+ *       改客户端字段只能影响 UI 门控，不会让服务端下发更多正文。
+ * - schedule/list: boutique.has_right 由 0 变 1（yxs/dhy/cxxy 课包），
+ *       swop 课包仍为 0；has_bought 即使会员也始终为 0；state_control 恒为 6，
+ *       free_trial 0/1 原样不变。
+ *       => 只改 has_right；已撤回 has_bought 改写（购买记录，非会员权益），
+ *          state_control / free_trial 保持原值不碰。
+ * - article/detail: 会员态 truncated:false、toc 全 unlocked、无 trial_read_percent/
+ *       trial_end_para_idx，并多出 audio（OSS 静态 mp3，公开无签名）。
+ *       ARTICLE_MAP 已覆盖这些 UI 字段；正文本身缺失是服务端没下发，无法补。
+ * - issue/detail: 会员态 question_book.state 由 intro 变 empty，其余 unlocked 已覆盖。
+ *
+ * === 12-30 21:47 第二份 HAR 复查 ===
+ * 1) 确认文章为纯服务端截断，无客户端旁路：
+ *      21:47 抓的《置身事内》 article/detail 只有 35 段（para_idx 0..34），
+ *      trial_read_percent:21、truncated:true，toc 最后一项在 para_idx 168；
+ *      H5 全文渲染只认 article.detail；audio 也放在同一响应 data.audio 里，
+ *      非会员响应中连 audio 字段都不存在（只有 has_audio:true）。
+ *      线上 bundle 里另一个能返回全文的接口是 /app10/preview/article?article_id=&pt=&view=full，
+ *      但实测无 CMS 预览令牌直接返回 -1500「没有该权限访问」。
+ *      => 代理层拿不到第 35 段以后的正文/音频，只能去掉付费墙 UI。
+ * 2) 新增接口 /online/schedule/list（课程包+课程）：course_list[].sku_mode 出现新值 "swop"，
+ *      SKU_MODES 已补 "swop"。
+ * 3) /app10/article/detail 走 ARTICLE_MAP；/online/schedule_column_modules、dhy/index_config、
+ *      article/marks、progress、note_list 均无会员门控字段，无需专门处理。
+ * 4) 仍未抓到原生播放器点播鉴权接口：抓包只有 schedule 列表、预览雪碧图和 dhy 页，
+ *      没有播放/课程详情请求。state_control=6、free_trial 经体验会员验证不是会员开关，
+ *      未改。
+ *
  * === 早前（19:00 批次）依据与结论 ===
  * 依据：ProxyPin 18:17 / 18:33 / 18:57 / 19:00 四份 HAR
  *       + H5 前端 bundle（yxs-pic.oss-cn-beijing.aliyuncs.com）
@@ -83,7 +115,7 @@ const PAST_DATETIME = "2024-01-01 08:00:00";
 const PAST_DATE = "2024/01/01";
 
 /* 会员 SKU 模式：dhy/wlxy/ofsxy 来自前端 bundle，yxs/cxxy 来自抓包里的课程 sku_mode */
-const SKU_MODES = ["dhy", "yxs", "cxxy", "wlxy", "ofsxy"];
+const SKU_MODES = ["dhy", "yxs", "cxxy", "wlxy", "ofsxy", "swop"];
 const PATCH_SKU_LIST = true;
 
 /* hundun-agent 的 api/auth/me 有 401，改 body 的同时把状态码改成 200 */
@@ -172,7 +204,6 @@ const SCHEDULE_MAP = {
 if (AGGRESSIVE) {
   SCHEDULE_MAP.state_control = 1;
   SCHEDULE_MAP.free_trial = 0;
-  SCHEDULE_MAP.has_bought = 1;
 }
 
 /* 文章详情：服务端已经截断正文（截断标志 + 试读百分比 + 目录锁定位）。
