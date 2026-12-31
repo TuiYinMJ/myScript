@@ -25,6 +25,28 @@
  *      插件侧已改为请求去掉 If-None-Match / If-Modified-Since / Accept-Encoding，
  *      响应统一删 ETag / 禁缓存。
  *
+ * === 12-31 09:20 PC 非会员 vs 会员 课程详情精确 diff ===
+ * 非会员 PC 课程详情（course.hundun.cn/get_course_detail）关键差异：
+ * - course_meta.allow_play: 非会员 3（可试看）/ 会员 1（完整播放），
+ *   PC 前端判定 hasPlaybackAccess = [1,2].includes(Number(allow_play))，这是第一道门。
+ * - course_meta.allow_download: 0->1；is_studying: 0->1；allow_play_title: "可试看"->""；price: "128元"->""。
+ * - free_trial_info: 非会员是对象（提示试看/去开通），会员是 null。
+ * - play_limit: 非会员有（试看结束等），会员响应里没有这个键，需删除。
+ * - playback_button.btn_name / btn_content_type / buy_item 在会员态为空对象/空串。
+ * 脚本已按会员基线清洗这些字段；oss_video_url 不返回权限字段，只能等非会员实测服务端是否放行。
+ *
+ * === 12-31 09:15 PC 网页端抓包补充 ===
+ * PC 端（www.hundun.cn / aiyuan.hundun.cn 静态站）播放走的是同一套 course.hundun.cn 接口：
+ *   get_course_detail?course_id=   -> course_detail.course_meta:
+ *        allow_play / allow_download / is_buy / is_free / state_control / free_trial_info
+ *   course/get_course_directory    -> data.directory[].free_trial（1=可免费看，0=锁）
+ *   oss_video_url?video_id=        -> video_info.playauth（阿里云 VOD 播放凭证，服务端签发）
+ *       注意：playauth 里带 STS 临时密钥与 ExpireTime，由服务端按账号权益签发；
+ *       若到期后该接口直接拒绝非会员，客户端改字段也无解，需到期后实测。
+ * 之前 get_course_detail 落在 FALLBACK 会被顺带改 is_buy/is_free，现在改用专用表；
+ * 新增 PC_DIRECTORY_MAP 把所有章节 free_trial 置 1。
+ * tobcms/tob/static/www/aiyuan 均无会员门控字段，不需要改。
+ *
  * === 12-30 22:13 方案 B：文章音频注入 ===
  * 非会员 article/detail 不下发 audio，但音频本体是公开静态文件：
  *   https://ossweb.hundun.cn/home-v10-audio/{YYYY-MM-DD}/{article_id}_g8_{voice}.mp3
@@ -166,6 +188,13 @@ const AUDIO_MISS_TTL = 6 * 3600 * 1000;
 const AUDIO_FOUND_TTL = 30 * 24 * 3600 * 1000;
 const AUDIO_WAIT_MS = 8000;
 
+/* 方案 C：本地 ASR 服务（hund_asr/server.py）。手机填电脑局域网 IP；留空关闭 */
+const ASR_BASE = "http://192.168.31.57:8787";
+const ASR_WAIT_MS = 4000;
+/* 电脑端服务没开 / 不可达时熔断 10 分钟，避免每篇文章都白等 4 秒 */
+const ASR_DOWN_KEY = "hund_asr_down_v1";
+const ASR_DOWN_TTL = 10 * 60 * 1000;
+
 function log(msg) {
   console.log("[hund] " + msg);
 }
@@ -244,7 +273,11 @@ const SCHEDULE_MAP = {
   is_free_4_user: true,
   /* 会员态课包 qrcode/qrtext 为空串，不再给「扫码兑换该课包」入口 */
   qrcode: "",
-  qrtext: ""
+  qrtext: "",
+  /* PC 端 online/schedule 列表项也带 allow_play=3，不补这个路由守卫仍拦（[1,2].includes(allow_play)） */
+  allow_play: 1,
+  allow_download: 1,
+  allow_play_title: ""
 };
 if (AGGRESSIVE) {
   SCHEDULE_MAP.state_control = 1;
@@ -263,6 +296,18 @@ const ARTICLE_MAP = {
 /* 月刊期次：未解锁期次前端会清空 sections 并显示解锁倒计时卡片 */
 const ISSUE_MAP = {
   unlocked: true
+};
+
+/* PC 网页端课程详情 / 目录（按会员态基线；is_buy/is_free 会员也仍是 0/false，不硬改） */
+const PC_COURSE_DETAIL_MAP = {
+  allow_play: 1,
+  allow_download: 1,
+  is_studying: 1,
+  allow_play_title: "",
+  price: ""
+};
+const PC_DIRECTORY_MAP = {
+  free_trial: 1
 };
 
 /* 课程包详情：底部「开通会员 学700+好课」横条由 boutique.is_dhy 控制 */
@@ -421,6 +466,10 @@ function pickMapping(key) {
     case "course.hundun.cn/boutique/get_package_detail":
     case "course.hundun.cn/boutique/get_package_brief":
       return [PACKAGE_MAP, "课程包权限"];
+    case "course.hundun.cn/get_course_detail":
+      return [PC_COURSE_DETAIL_MAP, "PC课程详情"];
+    case "course.hundun.cn/course/get_course_directory":
+      return [PC_DIRECTORY_MAP, "PC课程目录"];
     case "capi.hundun.cn/app10/article/detail":
       return [ARTICLE_MAP, "文章试读解锁"];
     case "capi.hundun.cn/app10/issue/detail":
@@ -536,7 +585,7 @@ function resolveAudio(data, done) {
       probeAudioHead(url, function (resp) {
         if (finished) return;
         if (resp) {
-          const size = parseInt(headerOf(resp.headers, "content-length"), 10) || 0;
+          const size = parseInt(String(headerOf(resp.headers, "content-length")).replace(/,/g, ""), 10) || 0;
           results[idx] = {
             voice: v.voice,
             label: v.label,
@@ -575,6 +624,99 @@ function resolveAudio(data, done) {
       }
     });
   });
+}
+
+/* PC 课程详情：会员态 free_trial_info=null、无 play_limit 键、购买按钮字段清空 */
+function cleanPcCourseDetail(obj, stat) {
+  const cd = obj && obj.course_detail;
+  if (!isObj(cd)) return;
+  if (cd.free_trial_info !== null && cd.free_trial_info !== undefined) {
+    cd.free_trial_info = null;
+    stat.n++; stat.keys.push("free_trial_info=null");
+  }
+  if (Object.prototype.hasOwnProperty.call(cd, "play_limit")) {
+    delete cd.play_limit;
+    stat.n++; stat.keys.push("del:play_limit");
+  }
+  const btn = cd.playback_button;
+  if (isObj(btn)) {
+    ["btn_name", "btn_content_type", "btn_content_no"].forEach(function (k) {
+      if (typeof btn[k] === "string" && btn[k] !== "") {
+        btn[k] = "";
+        stat.n++; stat.keys.push("playback_button." + k);
+      }
+    });
+    if (isObj(btn.buy_item) && Object.keys(btn.buy_item).length > 0) {
+      btn.buy_item = {};
+      stat.n++; stat.keys.push("playback_button.buy_item");
+    }
+  }
+}
+
+function appendAsrParas(data, paras) {
+  const list = Array.isArray(data.paras) ? data.paras : (data.paras = []);
+  let maxIdx = -1;
+  list.forEach(function (p) {
+    if (isObj(p) && typeof p.para_idx === "number" && p.para_idx > maxIdx) maxIdx = p.para_idx;
+  });
+  paras.forEach(function (p, i) {
+    const idx = maxIdx + 1 + i;
+    list.push({
+      para_idx: idx,
+      paragraph_id: "asr_" + idx,
+      t: "p",
+      text: isObj(p) ? String(p.text || "") : String(p || "")
+    });
+  });
+}
+
+function asrIsDown() {
+  try {
+    const raw = $persistentStore.read(ASR_DOWN_KEY);
+    if (!raw) return false;
+    const until = parseInt(raw, 10) || 0;
+    return Date.now() < until;
+  } catch (e) {
+    return false;
+  }
+}
+
+function asrMarkDown() {
+  try {
+    $persistentStore.write(String(Date.now() + ASR_DOWN_TTL), ASR_DOWN_KEY);
+  } catch (e) {}
+}
+
+function asrClearDown() {
+  try {
+    if ($persistentStore.read(ASR_DOWN_KEY)) $persistentStore.write("", ASR_DOWN_KEY);
+  } catch (e) {}
+}
+
+function fetchAsr(id, audioUrl, cb) {
+  let done = false;
+  function ret(v) { if (done) return; done = true; cb(v); }
+  if (asrIsDown()) { ret(null); return; }
+  setTimeout(function () { ret(null); }, ASR_WAIT_MS);
+  try {
+    const u = ASR_BASE.replace(/\/+$/, "") + "/article/" + encodeURIComponent(id) +
+              "?audio=" + encodeURIComponent(audioUrl);
+    $httpClient.get({ url: u, timeout: ASR_WAIT_MS - 300 }, function (err, resp, body) {
+      // 200=已缓存/已转好；202=后台转写中，都算服务在线
+      if (err || !resp || (resp.status !== 200 && resp.status !== 202)) {
+        log("ASR 服务不可达，10 分钟内跳过（仅注入音频）: " + (err || (resp && resp.status)));
+        asrMarkDown();
+        ret(null);
+        return;
+      }
+      asrClearDown();
+      if (resp.status !== 200) { ret(null); return; }
+      try {
+        const j = JSON.parse(body);
+        ret(j && j.paras && j.paras.length ? j.paras : null);
+      } catch (e) { ret(null); }
+    });
+  } catch (e) { asrMarkDown(); ret(null); }
 }
 
 function main() {
@@ -639,6 +781,7 @@ function main() {
   try {
     patchTree(obj, picked[0], stat, 0);
     if (PATCH_SKU_LIST) ensureSkuModes(obj, stat, 0);
+    if (key === "course.hundun.cn/get_course_detail") cleanPcCourseDetail(obj, stat);
   } catch (e) {
     log("改写异常，原样放行: " + e + " / " + key);
     $done({});
@@ -670,19 +813,30 @@ function main() {
   if (AUDIO_PATCH && key === "capi.hundun.cn/app10/article/detail" &&
       isObj(obj) && isObj(obj.data) && obj.data.article_id &&
       !obj.data.audio && obj.data.has_audio !== false) {
+    function attachAudio(audio, source) {
+      if (!audio || !audio.url || !ASR_BASE) { finish(audio, source); return; }
+      fetchAsr(String(obj.data.article_id), audio.url, function (paras) {
+        if (paras && paras.length) {
+          appendAsrParas(obj.data, paras);
+          stat.n += paras.length;
+          stat.keys.push("asr+" + paras.length);
+        }
+        finish(audio, source);
+      });
+    }
     const cached = audioCacheGet(String(obj.data.article_id));
     if (cached) {
       if (cached.miss) {
         log("音频探测跳过：近期未命中缓存 " + obj.data.article_id);
         finish(null, "");
       } else {
-        finish(cached, "缓存");
+        attachAudio(cached, "缓存");
       }
       return;
     }
     try {
       resolveAudio(obj.data, function (audio) {
-        finish(audio, "OSS探测");
+        attachAudio(audio, "OSS探测");
       });
     } catch (e) {
       log("音频探测异常，跳过: " + e);

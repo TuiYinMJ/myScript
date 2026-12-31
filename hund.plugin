@@ -1,5 +1,5 @@
 #!name = 混沌大学 会员改写（全接口）
-#!desc = 覆盖用户信息 / 会员页 / 课程列表权限 / 课程包 is_dhy / 文章试读 truncated+toc.locked / 月刊 unlocked / AI 助手会员状态；补齐 sku_list 全部模式；文章音频 OSS 探测注入（听全文）；清 gzip/ETag 且禁止缓存
+#!desc = 覆盖用户信息 / 会员页 / 课程列表权限 / 课程包 is_dhy / 文章试读 truncated+toc.locked / 月刊 unlocked / AI 助手会员状态；补齐 sku_list 全部模式；文章音频 OSS 探测 + 本地 ASR 全文注入；PC 端点 get_course_detail/目录权限；清 gzip/ETag 且禁止缓存
 #!author = Aether
 #!homepage = https://github.com/TuiYinMJ/myScript
 #!icon = https://github.com/TuiYinMJ/myScript/blob/master/res/hund.png?raw=true
@@ -26,7 +26,7 @@ response if ${url} ~= /^https:\/\/(?:user|capi|course)\.hundun\.cn\/|^https:\/\/
 #
 # 最稳妥的用法（不受 GitHub raw 连通性与远程缓存影响）：
 #   把 js/hund.js 放进 Loon 脚本目录，改用同目录下的 hund-local.plugin（script("hund.js")）。
-response if ${url} ~= /^https:\/\/(?:user|capi|course)\.hundun\.cn\/|^https:\/\/tools\.hundun\.cn\/h5Bin\/hundun-agent\/api\/auth\//i then script("https://raw.githubusercontent.com/TuiYinMJ/myScript/refs/heads/master/js/hund.js?v=8") with tag="混沌会员全接口", timeout=20, requires_body=true, debug=true
+response if ${url} ~= /^https:\/\/(?:user|capi|course)\.hundun\.cn\/|^https:\/\/tools\.hundun\.cn\/h5Bin\/hundun-agent\/api\/auth\//i then script("https://raw.githubusercontent.com/TuiYinMJ/myScript/refs/heads/master/js/hund.js?v=13") with tag="混沌会员全接口", timeout=20, requires_body=true, debug=true
 
 [MITM]
 hostname = user.hundun.cn, capi.hundun.cn, course.hundun.cn, tools.hundun.cn
