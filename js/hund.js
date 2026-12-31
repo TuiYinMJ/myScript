@@ -35,6 +35,13 @@
  * - playback_button.btn_name / btn_content_type / buy_item 在会员态为空对象/空串。
  * 脚本已按会员基线清洗这些字段；oss_video_url 不返回权限字段，只能等非会员实测服务端是否放行。
  *
+ * === 12-31 10:40 音频文件名 gN 版本不固定 ===
+ * 之前硬编码 {article_id}_g8_{voice}.mp3，但实测同类文章有 g6/g7/g8 多代音频：
+ *   a102133416715362304000 只有 2026-12-24/g6；a102133416712569053184 有 12-24/g7 与 12-26/g8；
+ *   a102133416708965502976 只有 12-25/g8。会员响应给的是最新日期的那代（12-26/g8）。
+ * 现在探测窗口内所有 (日期, g1..g12) 组合，取「日期最新 + g 最大」，再拉 4 个音色。
+ * 缓存前缀升到 v2，作废旧版写入的 6 小时 miss 缓存。
+ *
  * === 12-31 09:15 PC 网页端抓包补充 ===
  * PC 端（www.hundun.cn / aiyuan.hundun.cn 静态站）播放走的是同一套 course.hundun.cn 接口：
  *   get_course_detail?course_id=   -> course_detail.course_meta:
@@ -183,17 +190,13 @@ const AUDIO_VOICES = [
 const AUDIO_DAY_BEFORE = 3;
 const AUDIO_DAY_AFTER = 7;
 const AUDIO_BYTES_PER_SEC = 16000;
-const AUDIO_CACHE_PREFIX = "hund_audio_v1_";
+const AUDIO_MIN_BYTES = 300000;            // 太小的多为 404 页面，直接忽略
+const AUDIO_GENS = ["g8", "g7", "g6", "g9", "g5", "g10", "g4", "g11", "g3", "g12"];
+const AUDIO_CACHE_PREFIX = "hund_audio_v2_"; // v2: 带 gN 探测，旧 miss 不再复用
 const AUDIO_MISS_TTL = 6 * 3600 * 1000;
 const AUDIO_FOUND_TTL = 30 * 24 * 3600 * 1000;
-const AUDIO_WAIT_MS = 8000;
+const AUDIO_WAIT_MS = 10000;
 
-/* 方案 C：本地 ASR 服务（hund_asr/server.py）。手机填电脑局域网 IP；留空关闭 */
-const ASR_BASE = "http://192.168.31.57:8787";
-const ASR_WAIT_MS = 4000;
-/* 电脑端服务没开 / 不可达时熔断 10 分钟，避免每篇文章都白等 4 秒 */
-const ASR_DOWN_KEY = "hund_asr_down_v1";
-const ASR_DOWN_TTL = 10 * 60 * 1000;
 
 function log(msg) {
   console.log("[hund] " + msg);
@@ -573,15 +576,17 @@ function resolveAudio(data, done) {
 
   const candidates = [];
   for (let d = -AUDIO_DAY_BEFORE; d <= AUDIO_DAY_AFTER; d++) candidates.push(shiftDay(cp, d));
+  const dayPos = {};
+  candidates.forEach(function (d, i) { dayPos[d] = i; });
 
   let resolved = false;
-  let pending = candidates.length;
+  const hits = [];
 
-  function loadVoices(day) {
+  function loadVoices(day, gen) {
     const results = new Array(AUDIO_VOICES.length);
     let left = AUDIO_VOICES.length;
     AUDIO_VOICES.forEach(function (v, idx) {
-      const url = AUDIO_PREFIX + day + "/" + id + "_g8_" + v.voice + ".mp3";
+      const url = AUDIO_PREFIX + day + "/" + id + "_" + gen + "_" + v.voice + ".mp3";
       probeAudioHead(url, function (resp) {
         if (finished) return;
         if (resp) {
@@ -603,27 +608,77 @@ function resolveAudio(data, done) {
           const main = voices[0];
           const audio = { url: main.url, duration_sec: main.duration_sec, voices: voices };
           audioCacheSet(id, audio);
-          log("音频命中 " + day + " / " + id + " 共 " + voices.length + " 个音色 / " + main.duration_sec + "s");
+          log("音频命中 " + day + "/" + gen + " / " + id + " 共 " + voices.length + " 个音色 / " + main.duration_sec + "s");
           finish(audio);
         }
       });
     });
   }
 
-  candidates.forEach(function (day) {
-    const testUrl = AUDIO_PREFIX + day + "/" + id + "_g8_" + AUDIO_VOICES[0].voice + ".mp3";
-    probeAudioHead(testUrl, function (resp) {
-      if (finished || resolved) return;
-      if (resp) {
-        resolved = true;
-        loadVoices(day);
-      } else if (--pending === 0) {
-        audioCacheMiss(id);
-        log("音频探测未命中（窗口 " + candidates.length + " 天） " + id);
-        finish(null);
-      }
+  function decide() {
+    if (finished || resolved) return;
+    resolved = true;
+    if (!hits.length) {
+      audioCacheMiss(id);
+      log("音频探测未命中（" + candidates.length + " 天 × " + AUDIO_GENS.length + " 代） " + id);
+      finish(null);
+      return;
+    }
+    // 多代/多日期并存时：取最新日期，同日取 g 号最大（与会员响应一致）
+    hits.sort(function (a, b) {
+      const dd = dayPos[b.day] - dayPos[a.day];
+      if (dd !== 0) return dd;
+      return (parseInt(b.gen.slice(1), 10) || 0) - (parseInt(a.gen.slice(1), 10) || 0);
     });
+    const best = hits[0];
+    log("音频候选 " + hits.length + " 个，选 " + best.day + "/" + best.gen);
+    loadVoices(best.day, best.gen);
+  }
+
+  // 限并发 16：Loon 的每次 $httpClient 都是独立连接，一把并发 100+ 会被 OSS 拖慢
+  function runProbes(items, onDone) {
+    let idx = 0, active = 0, left = items.length;
+    if (!left) { onDone(); return; }
+    function next() {
+      while (active < 16 && idx < items.length) {
+        const it = items[idx++];
+        active++;
+        probeAudioHead(AUDIO_PREFIX + it.day + "/" + id + "_" + it.gen + "_" + AUDIO_VOICES[0].voice + ".mp3",
+          function (resp) {
+            if (!finished) {
+              if (resp) {
+                const size = parseInt(String(headerOf(resp.headers, "content-length")).replace(/,/g, ""), 10) || 0;
+                if (size >= AUDIO_MIN_BYTES) hits.push({ day: it.day, gen: it.gen });
+              }
+            }
+            active--; left--;
+            if (left === 0) onDone(); else next();
+          });
+      }
+    }
+    next();
+  }
+
+  // 第一阶段只测最可能的组合（封面 ±1 及 +2 天 × g8/g7/g6），命中后不再扩大探测
+  const FAST_GENS = ["g8", "g7", "g6"];
+  const fastDays = [-1, 0, 1, 2].map(function (d) { return shiftDay(cp, d); });
+  const fastItems = [];
+  fastDays.forEach(function (day) {
+    FAST_GENS.forEach(function (gen) { fastItems.push({ day: day, gen: gen }); });
   });
+  runProbes(fastItems, function () {
+    if (finished) return;
+    if (hits.length) { decide(); return; }
+    const rest = [];
+    candidates.forEach(function (day) {
+      AUDIO_GENS.forEach(function (gen) {
+        if (fastDays.indexOf(day) >= 0 && FAST_GENS.indexOf(gen) >= 0) return;
+        rest.push({ day: day, gen: gen });
+      });
+    });
+    runProbes(rest, function () { if (!finished) decide(); });
+  });
+
 }
 
 /* PC 课程详情：会员态 free_trial_info=null、无 play_limit 键、购买按钮字段清空 */
@@ -651,72 +706,6 @@ function cleanPcCourseDetail(obj, stat) {
       stat.n++; stat.keys.push("playback_button.buy_item");
     }
   }
-}
-
-function appendAsrParas(data, paras) {
-  const list = Array.isArray(data.paras) ? data.paras : (data.paras = []);
-  let maxIdx = -1;
-  list.forEach(function (p) {
-    if (isObj(p) && typeof p.para_idx === "number" && p.para_idx > maxIdx) maxIdx = p.para_idx;
-  });
-  paras.forEach(function (p, i) {
-    const idx = maxIdx + 1 + i;
-    list.push({
-      para_idx: idx,
-      paragraph_id: "asr_" + idx,
-      t: "p",
-      text: isObj(p) ? String(p.text || "") : String(p || "")
-    });
-  });
-}
-
-function asrIsDown() {
-  try {
-    const raw = $persistentStore.read(ASR_DOWN_KEY);
-    if (!raw) return false;
-    const until = parseInt(raw, 10) || 0;
-    return Date.now() < until;
-  } catch (e) {
-    return false;
-  }
-}
-
-function asrMarkDown() {
-  try {
-    $persistentStore.write(String(Date.now() + ASR_DOWN_TTL), ASR_DOWN_KEY);
-  } catch (e) {}
-}
-
-function asrClearDown() {
-  try {
-    if ($persistentStore.read(ASR_DOWN_KEY)) $persistentStore.write("", ASR_DOWN_KEY);
-  } catch (e) {}
-}
-
-function fetchAsr(id, audioUrl, cb) {
-  let done = false;
-  function ret(v) { if (done) return; done = true; cb(v); }
-  if (asrIsDown()) { ret(null); return; }
-  setTimeout(function () { ret(null); }, ASR_WAIT_MS);
-  try {
-    const u = ASR_BASE.replace(/\/+$/, "") + "/article/" + encodeURIComponent(id) +
-              "?audio=" + encodeURIComponent(audioUrl);
-    $httpClient.get({ url: u, timeout: ASR_WAIT_MS - 300 }, function (err, resp, body) {
-      // 200=已缓存/已转好；202=后台转写中，都算服务在线
-      if (err || !resp || (resp.status !== 200 && resp.status !== 202)) {
-        log("ASR 服务不可达，10 分钟内跳过（仅注入音频）: " + (err || (resp && resp.status)));
-        asrMarkDown();
-        ret(null);
-        return;
-      }
-      asrClearDown();
-      if (resp.status !== 200) { ret(null); return; }
-      try {
-        const j = JSON.parse(body);
-        ret(j && j.paras && j.paras.length ? j.paras : null);
-      } catch (e) { ret(null); }
-    });
-  } catch (e) { asrMarkDown(); ret(null); }
 }
 
 function main() {
@@ -813,30 +802,19 @@ function main() {
   if (AUDIO_PATCH && key === "capi.hundun.cn/app10/article/detail" &&
       isObj(obj) && isObj(obj.data) && obj.data.article_id &&
       !obj.data.audio && obj.data.has_audio !== false) {
-    function attachAudio(audio, source) {
-      if (!audio || !audio.url || !ASR_BASE) { finish(audio, source); return; }
-      fetchAsr(String(obj.data.article_id), audio.url, function (paras) {
-        if (paras && paras.length) {
-          appendAsrParas(obj.data, paras);
-          stat.n += paras.length;
-          stat.keys.push("asr+" + paras.length);
-        }
-        finish(audio, source);
-      });
-    }
     const cached = audioCacheGet(String(obj.data.article_id));
     if (cached) {
       if (cached.miss) {
         log("音频探测跳过：近期未命中缓存 " + obj.data.article_id);
         finish(null, "");
       } else {
-        attachAudio(cached, "缓存");
+        finish(cached, "缓存");
       }
       return;
     }
     try {
       resolveAudio(obj.data, function (audio) {
-        attachAudio(audio, "OSS探测");
+        finish(audio, "OSS探测");
       });
     } catch (e) {
       log("音频探测异常，跳过: " + e);
